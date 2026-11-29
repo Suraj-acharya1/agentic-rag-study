@@ -336,3 +336,119 @@ def test_qdrant_cloud_mode_and_local_default(tmp_path: Path, monkeypatch) -> Non
         ("rag_child_chunks", "doc_id"),
         ("rag_child_chunks", "subject"),
     ]
+
+
+def test_gemini_api_embedder_and_collection_recreation(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+    from app.db.sqlite_store import SQLiteStore
+    from app.ingestion import indexer as indexer_mod
+
+    recorded_calls: list[tuple[str, dict]] = []
+
+    class DummyResponse:
+        def __init__(self, count: int) -> None:
+            self._count = count
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "embeddings": [
+                    {"values": [float(i + 1) * 0.01] * 768}
+                    for i in range(self._count)
+                ]
+            }
+
+    class DummyHttpxClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def post(self, url: str, json: dict):
+            recorded_calls.append((url, json))
+            return DummyResponse(len(json["requests"]))
+
+    monkeypatch.setattr(indexer_mod.httpx, "Client", DummyHttpxClient)
+
+    # Requires GEMINI_API_KEY
+    with pytest.raises(ValueError, match="GEMINI_API_KEY"):
+        indexer_mod.GeminiAPIEmbedder(api_key=None)
+
+    provider_from_flag = indexer_mod.create_embedding_provider(
+        embedding_model="BAAI/bge-m3",
+        embedding_provider="gemini",
+        gemini_api_key="test-gemini-key",
+    )
+    assert isinstance(provider_from_flag, indexer_mod.GeminiAPIEmbedder)
+    assert provider_from_flag.model_name == "gemini-embedding-001"
+
+    provider_from_model = indexer_mod.create_embedding_provider(
+        embedding_model="gemini-embedding-001",
+        embedding_provider="local",
+        gemini_api_key="test-gemini-key",
+    )
+    assert isinstance(provider_from_model, indexer_mod.GeminiAPIEmbedder)
+
+    # Batching > 100 documents splits cleanly into [100, 5] requests
+    doc_vectors = provider_from_flag.embed_documents([f"chunk {i}" for i in range(105)])
+    assert len(doc_vectors) == 105
+    assert len(doc_vectors[0]) == 768
+    assert [len(call[1]["requests"]) for call in recorded_calls] == [100, 5]
+    assert recorded_calls[0][0] == (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        "gemini-embedding-001:batchEmbedContents?key=test-gemini-key"
+    )
+    assert recorded_calls[0][1]["requests"][0]["outputDimensionality"] == 768
+    assert recorded_calls[0][1]["requests"][0]["taskType"] == "RETRIEVAL_DOCUMENT"
+
+    query_vec = provider_from_flag.embed_query("quantum tunneling")
+    assert len(query_vec) == 768
+    assert recorded_calls[-1][1]["requests"][0]["taskType"] == "RETRIEVAL_QUERY"
+    assert recorded_calls[-1][1]["requests"][0]["outputDimensionality"] == 768
+
+    # Startup warmup skips GeminiAPIEmbedder so boot makes zero embedding API calls
+    calls_before_startup = len(recorded_calls)
+    app = create_app(
+        settings=Settings(
+            _env_file=None,
+            data_dir=tmp_path / "startup_data",
+            qdrant_path=tmp_path / "startup_data" / "qdrant",
+            sqlite_path=tmp_path / "startup_data" / "metadata.db",
+            pdf_storage_dir=tmp_path / "startup_data" / "pdfs",
+            embedding_provider="gemini",
+            embedding_model="gemini-embedding-001",
+            gemini_api_key="test-gemini-key",
+            enable_reranker=False,
+            enable_startup_warmup=True,
+        )
+    )
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        assert isinstance(app.state.indexer.embedder, indexer_mod.GeminiAPIEmbedder)
+    assert len(recorded_calls) == calls_before_startup
+
+    # Switching embedders with a different vector dimension recreates the Qdrant collection
+    store = SQLiteStore(tmp_path / "recreate.db")
+    idx_128 = indexer_mod.HybridIndexer(
+        qdrant_path=tmp_path / "recreate_qdrant",
+        sqlite_store=store,
+        embedder=DeterministicHashEmbedder(dim=128),
+    )
+    idx_128._ensure_collection(128)
+    assert idx_128.client.get_collection(idx_128.collection_name).config.params.vectors.size == 128
+    idx_128.close()
+
+    idx_768 = indexer_mod.HybridIndexer(
+        qdrant_path=tmp_path / "recreate_qdrant",
+        sqlite_store=store,
+        embedder=provider_from_flag,
+    )
+    idx_768._ensure_collection(768)
+    assert idx_768.client.get_collection(idx_768.collection_name).config.params.vectors.size == 768
+    idx_768.close()

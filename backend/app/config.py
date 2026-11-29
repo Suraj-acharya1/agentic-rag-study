@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     groq_api_key: Optional[str] = None
     gemini_api_key: Optional[str] = None
     ollama_host: str = "http://localhost:11434"
+    embedding_provider: str = "local"  # local | gemini
     embedding_model: str = "BAAI/bge-m3"
 
     data_dir: Path = BACKEND_DIR / "data"

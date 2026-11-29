@@ -57,6 +57,7 @@ from app.db.sqlite_store import SQLiteStore
 from app.ingestion.chunker import PagePinnedChunker
 from app.ingestion.indexer import (
     EmbeddingProvider,
+    GeminiAPIEmbedder,
     HybridIndexer,
     create_embedding_provider,
 )
@@ -222,6 +223,8 @@ def create_app(
         embedding_provider = embedder or create_embedding_provider(
             embedding_model=cfg.embedding_model,
             ollama_host=cfg.ollama_host,
+            embedding_provider=cfg.embedding_provider,
+            gemini_api_key=cfg.gemini_api_key,
         )
         indexer = HybridIndexer(
             qdrant_path=(
@@ -287,14 +290,20 @@ def create_app(
         app.state.agent_graph = agent_graph
 
         warmup_task: Optional[asyncio.Task[Any]] = None
-        if cfg.enable_startup_warmup and (embedder is None or reranker_scorer is None):
+        should_warmup_embedder = (
+            embedder is None and not isinstance(embedding_provider, GeminiAPIEmbedder)
+        )
+        should_warmup_reranker = reranker_scorer is None and cfg.enable_reranker
+        if cfg.enable_startup_warmup and (
+            should_warmup_embedder or should_warmup_reranker
+        ):
             def _warmup_models() -> None:
-                if embedder is None:
+                if should_warmup_embedder:
                     try:
                         embedding_provider.embed_query("warmup")
                     except Exception as exc:
                         logging.getLogger(__name__).warning("Embedder warmup skipped: %s", exc)
-                if reranker_scorer is None and cfg.enable_reranker:
+                if should_warmup_reranker:
                     try:
                         reranker.warmup()
                     except Exception as exc:

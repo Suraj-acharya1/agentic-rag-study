@@ -239,13 +239,115 @@ class BgeM3Provider:
         return self._resolve().embed_query(text)
 
 
+class GeminiAPIEmbedder:
+    """Lightweight remote dense embeddings via Google Gemini batchEmbedContents API."""
+
+    _ENDPOINT_TEMPLATE = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        "{model}:batchEmbedContents?key={api_key}"
+    )
+
+    def __init__(
+        self,
+        api_key: Optional[str],
+        model_name: str = "gemini-embedding-001",
+        output_dimensionality: int = 768,
+        batch_size: int = 100,
+        timeout: float = 60.0,
+    ) -> None:
+        clean_key = (api_key or "").strip()
+        if not clean_key:
+            raise ValueError(
+                "GEMINI_API_KEY must be set when using EMBEDDING_PROVIDER=gemini."
+            )
+        raw_model = (model_name or "gemini-embedding-001").strip()
+        if raw_model.startswith("models/"):
+            raw_model = raw_model[len("models/") :]
+        if not raw_model.lower().startswith("gemini"):
+            raw_model = "gemini-embedding-001"
+
+        self.api_key = clean_key
+        self.model_name = raw_model
+        self.output_dimensionality = output_dimensionality
+        self.batch_size = min(max(1, batch_size), 100)
+        self.timeout = timeout
+
+    def _batch_embed(
+        self,
+        texts: Sequence[str],
+        task_type: str,
+    ) -> list[list[float]]:
+        if not texts:
+            return []
+        url = self._ENDPOINT_TEMPLATE.format(
+            model=self.model_name,
+            api_key=self.api_key,
+        )
+        all_vectors: list[list[float]] = []
+        with httpx.Client(timeout=self.timeout) as client:
+            for start in range(0, len(texts), self.batch_size):
+                chunk = texts[start : start + self.batch_size]
+                payload = {
+                    "requests": [
+                        {
+                            "model": f"models/{self.model_name}",
+                            "content": {"parts": [{"text": text if text else " "}]},
+                            "taskType": task_type,
+                            "outputDimensionality": self.output_dimensionality,
+                        }
+                        for text in chunk
+                    ]
+                }
+                resp = client.post(url, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                embeddings = data.get("embeddings", [])
+                if len(embeddings) != len(chunk):
+                    raise RuntimeError(
+                        f"Gemini batchEmbedContents returned {len(embeddings)} vectors for {len(chunk)} texts."
+                    )
+                for item in embeddings:
+                    all_vectors.append([float(v) for v in item["values"]])
+        return all_vectors
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        return self._batch_embed(texts, task_type="RETRIEVAL_DOCUMENT")
+
+    def embed_query(self, text: str) -> list[float]:
+        vectors = self._batch_embed([text], task_type="RETRIEVAL_QUERY")
+        return vectors[0]
+
+
 def create_embedding_provider(
     embedding_model: str,
     ollama_host: str = "http://localhost:11434",
+    embedding_provider: str = "local",
+    gemini_api_key: Optional[str] = None,
 ) -> EmbeddingProvider:
-    """Select an embedding provider based on EMBEDDING_MODEL configuration."""
+    """Select an embedding provider based on EMBEDDING_PROVIDER and EMBEDDING_MODEL."""
+    normalized_provider = (embedding_provider or "local").strip().lower()
     normalized = (embedding_model or "BAAI/bge-m3").strip()
     lower = normalized.lower()
+
+    if (
+        normalized_provider == "gemini"
+        or lower.startswith("gemini")
+        or lower.startswith("models/gemini")
+    ):
+        model_id = (
+            normalized
+            if lower.startswith("gemini") or lower.startswith("models/gemini")
+            else "gemini-embedding-001"
+        )
+        return GeminiAPIEmbedder(
+            api_key=gemini_api_key,
+            model_name=model_id,
+        )
+    if normalized_provider != "local":
+        raise ValueError(
+            f"Unsupported EMBEDDING_PROVIDER '{embedding_provider}'. Expected 'local' or 'gemini'."
+        )
+
     if lower.startswith("ollama:"):
         model = normalized.split(":", 1)[1].strip()
         return OllamaEmbeddingProvider(model_name=model, host=ollama_host)
@@ -396,20 +498,26 @@ class HybridIndexer:
     def _ensure_collection(self, vector_size: int) -> None:
         if self.client.collection_exists(self.collection_name):
             info = self.client.get_collection(self.collection_name)
-            existing_size = info.config.params.vectors.size  # type: ignore[union-attr]
-            if existing_size != vector_size:
-                raise ValueError(
-                    f"Qdrant collection '{self.collection_name}' has vector dimension "
-                    f"{existing_size}, but embedder '{self.embedder.model_name}' produces "
-                    f"dimension {vector_size}. Re-index or use a fresh data directory."
+            existing_size = getattr(info.config.params.vectors, "size", None)
+            if existing_size is not None and existing_size != vector_size:
+                logger.warning(
+                    "Qdrant collection '%s' has dimension %s, expected %s for '%s'. Recreating collection.",
+                    self.collection_name,
+                    existing_size,
+                    vector_size,
+                    self.embedder.model_name,
                 )
-            self._ensure_payload_indexes()
-            return
+                self.client.delete_collection(collection_name=self.collection_name)
+                self._payload_indexes_ensured = False
+            else:
+                self._ensure_payload_indexes()
+                return
 
         self.client.create_collection(
             collection_name=self.collection_name,
             vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
         )
+        self._payload_indexes_ensured = False
         self._ensure_payload_indexes()
 
     def index_children(self, children: Sequence[ChildChunkRecord]) -> int:
